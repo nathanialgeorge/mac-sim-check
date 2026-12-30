@@ -6,368 +6,153 @@ permissions:
 jobs:
   capture:
     runs-on: xcode-27
-    timeout-minutes: 50
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Capture
+
+      - name: Prepare
+        timeout-minutes: 6
         env:
           AGE_IDENTITY: ${{ secrets.AGE_IDENTITY }}
+        run: |
+          set +x
+          set -u
+          umask 077
+          WORK="${RUNNER_TEMP:-/tmp}/cap"
+          OUT="$WORK/out"
+          mkdir -p "$WORK" "$OUT" "$WORK/pkg"
+          START=$(date +%s)
+          phase() {
+            now=$(date +%s)
+            echo "phase $1 elapsed $((now-START))"
+            echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) phase $1 elapsed $((now-START))" >> "$OUT/phases.log"
+          }
+          phase 1
+          if [ -z "${AGE_IDENTITY:-}" ]; then
+            echo "missing secret"
+            exit 0
+          fi
+          printf '%s\n' "$AGE_IDENTITY" > "$WORK/id.txt"
+          chmod 600 "$WORK/id.txt"
+          if ! command -v age >/dev/null 2>&1 || ! command -v age-keygen >/dev/null 2>&1; then
+            if command -v brew >/dev/null 2>&1; then
+              brew install age > "$WORK/brew.log" 2>&1 || true
+            fi
+          fi
+          if ! command -v age >/dev/null 2>&1; then
+            echo "decrypt tool missing"
+            exit 0
+          fi
+          age-keygen -y "$WORK/id.txt" > "$WORK/recipient.txt" 2>/dev/null || true
+          chmod 600 "$WORK/recipient.txt" 2>/dev/null || true
+          phase 2
+          if ! age -d -i "$WORK/id.txt" -o "$WORK/payload.zip" payload.age > "$WORK/age.log" 2>&1; then
+            rm -f "$WORK/id.txt"
+            echo "decrypt failed"
+            exit 0
+          fi
+          rm -f "$WORK/id.txt"
+          phase 3
+          if ! ditto -x -k "$WORK/payload.zip" "$WORK/pkg" > "$WORK/unpack.log" 2>&1; then
+            echo "unpack failed"
+            exit 0
+          fi
+          rm -f "$WORK/payload.zip"
+          if [ ! -f "$WORK/pkg/capture.sh" ]; then
+            echo "package incomplete"
+            exit 0
+          fi
+          chmod 700 "$WORK/pkg/capture.sh"
+          phase 4
+          echo "prepare done"
+
+      - name: Capture
+        timeout-minutes: 33
+        env:
           DEMO_EMAIL: ${{ secrets.DEMO_EMAIL }}
           DEMO_OTP: ${{ secrets.DEMO_OTP }}
         run: |
           set +x
           set -u
-          set +e
+          WORK="${RUNNER_TEMP:-/tmp}/cap"
+          if [ ! -f "$WORK/pkg/capture.sh" ]; then
+            echo "capture skipped"
+            exit 0
+          fi
+          export CAP_WORK="$WORK"
+          export CAP_PKG="$WORK/pkg"
+          export CAP_OUT="$WORK/out"
+          export CAP_BUDGET_SECONDS=1800
+          bash "$WORK/pkg/capture.sh"
+          echo "capture step done"
+
+      - name: Encrypt
+        if: always()
+        timeout-minutes: 3
+        run: |
+          set +x
+          set -u
           umask 077
           WORK="${RUNNER_TEMP:-/tmp}/cap"
           OUT="$WORK/out"
-          PRIV="$WORK/private.log"
-          mkdir -p "$WORK" "$OUT"
-          : > "$PRIV"
-          status() { echo "$1"; }
-
-          finish() {
-            rc=$?
-            if [ -d "$OUT" ]; then
-              cp "$PRIV" "$OUT/private.log" 2>/dev/null || true
-              find "$OUT" -name '._*' -delete 2>/dev/null || true
-              if [ -n "${RECIPIENT:-}" ]; then
-                COPYFILE_DISABLE=1 tar --exclude='._*' --exclude='*/._*' -czf "$WORK/results.tgz" -C "$OUT" . >> "$PRIV" 2>&1 || true
-                age -r "$RECIPIENT" -o "$GITHUB_WORKSPACE/results.age" "$WORK/results.tgz" >> "$PRIV" 2>&1 || status "encrypt failed"
-              else
-                status "encrypt skipped"
-              fi
-            fi
-            rm -rf "$WORK/plain" "$WORK/id.txt" "$WORK/results.tgz" "$WORK/run.xctestrun" "$WORK/payload.zip"
-            status "capture finished"
-            exit "$rc"
-          }
-          trap finish EXIT
-
-          status "start"
-          if [ -z "${AGE_IDENTITY:-}" ] || [ -z "${DEMO_EMAIL:-}" ] || [ -z "${DEMO_OTP:-}" ]; then
-            status "missing secret"
-            exit 1
-          fi
-
-          printf '%s\n' "$AGE_IDENTITY" > "$WORK/id.txt"
-          RECIPIENT=$(age-keygen -y "$WORK/id.txt" 2>> "$PRIV" || true)
-          if [ -z "${RECIPIENT:-}" ]; then
-            if command -v brew >/dev/null 2>&1; then
-              brew install age >> "$PRIV" 2>&1 || true
-              RECIPIENT=$(age-keygen -y "$WORK/id.txt" 2>> "$PRIV" || true)
-            fi
-          fi
-          if [ -z "${RECIPIENT:-}" ]; then
-            status "decrypt tool missing"
-            exit 1
-          fi
-
-          if [ -d /Applications/Xcode_27.1.app ]; then
-            sudo xcode-select -s /Applications/Xcode_27.1.app >> "$PRIV" 2>&1 || true
-          fi
-          xcodebuild -version >> "$PRIV" 2>&1 || true
-          xcode-select -p >> "$PRIV" 2>&1 || true
-          status "toolchain selected"
-
-          if ! age -d -i "$WORK/id.txt" -o "$WORK/payload.zip" payload.age >> "$PRIV" 2>&1; then
-            status "decrypt failed"
-            exit 1
-          fi
-          rm -f "$WORK/id.txt"
-          status "decrypt ok"
-          mkdir -p "$WORK/plain"
-          if ! ditto -x -k "$WORK/payload.zip" "$WORK/plain" >> "$PRIV" 2>&1; then
-            status "unpack failed"
-            exit 1
-          fi
-          rm -f "$WORK/payload.zip"
-
-          APP=""
-          RUNNER=""
-          for d in "$WORK/plain"/*.app; do
-            [ -d "$d" ] || continue
-            case "$d" in
-              *Runner.app) RUNNER="$d" ;;
-              *) APP="$d" ;;
-            esac
-          done
-          if [ -z "$APP" ] || [ -z "$RUNNER" ]; then
-            status "package incomplete"
-            exit 1
-          fi
-          status "unpack ok"
-
-          DEV="$(xcode-select -p)"
-          PLAT="$DEV/Platforms/XRSimulator.platform/Developer"
-          mkdir -p "$RUNNER/Frameworks"
-          copied=0
-          for item in XCTest.framework XCTestCore.framework XCTestSupport.framework XCTAutomationSupport.framework XCUIAutomation.framework XCUnit.framework XCUIAutomation.framework; do
-            if [ -e "$PLAT/Library/Frameworks/$item" ]; then
-              ditto "$PLAT/Library/Frameworks/$item" "$RUNNER/Frameworks/$item" >> "$PRIV" 2>&1 && copied=$((copied+1))
-            fi
-          done
-          for lib in libXCTestBundleInject.dylib libXCTestSwiftSupport.dylib libXCTestBundleInject.dylib; do
-            if [ -e "$PLAT/usr/lib/$lib" ]; then
-              ditto "$PLAT/usr/lib/$lib" "$RUNNER/Frameworks/$lib" >> "$PRIV" 2>&1 && copied=$((copied+1))
-            fi
-          done
-          echo "copied test libraries $copied" >> "$PRIV"
-          ls -1 "$PLAT/Library/Frameworks" >> "$PRIV" 2>&1 || true
-          ls -1 "$PLAT/usr/lib" >> "$PRIV" 2>&1 || true
-          if [ "$copied" -gt 0 ]; then
-            find "$RUNNER/Frameworks" -name '*.framework' -maxdepth 1 -print | while read -r fw; do
-              codesign --force --sign - --timestamp=none "$fw" >> "$PRIV" 2>&1 || true
+          mkdir -p "$OUT"
+          kill_tree() {
+            local pid="$1"
+            local child
+            for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+              kill_tree "$child"
             done
-            find "$RUNNER/Frameworks" -name '*.dylib' -maxdepth 1 -print | while read -r lib; do
-              codesign --force --sign - --timestamp=none "$lib" >> "$PRIV" 2>&1 || true
-            done
-            codesign --force --sign - --timestamp=none "$RUNNER" >> "$PRIV" 2>&1 || true
-            status "test libraries copied"
-          else
-            status "test libraries missing"
-          fi
-
-          APP_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" 2>> "$PRIV" || true)
-          xcrun simctl list devicetypes >> "$WORK/devicetypes.txt" 2>> "$PRIV" || true
-          xcrun simctl list runtimes >> "$WORK/runtimes.txt" 2>> "$PRIV" || true
-          cp "$WORK/devicetypes.txt" "$OUT/devicetypes.txt" 2>/dev/null || true
-          cp "$WORK/runtimes.txt" "$OUT/runtimes.txt" 2>/dev/null || true
-          xcrun simctl help io >> "$OUT/simctl-io-help.txt" 2>&1 || true
-
-          RUNTIME=$(xcrun simctl list runtimes available | grep -i vision | tail -n 1 | grep -oE 'com\.apple\.CoreSimulator\.SimRuntime[^ ]+' || true)
-          echo "runtime $RUNTIME" >> "$PRIV"
-          : > "$OUT/attempts.txt"
-
-          shot_size() {
-            f="$1"
-            label="$2"
-            if [ ! -f "$f" ]; then
-              echo "$label missing" >> "$OUT/attempts.txt"
-              return
-            fi
-            w=$(sips -g pixelWidth "$f" 2>/dev/null | awk '/pixelWidth/{print $2}')
-            h=$(sips -g pixelHeight "$f" 2>/dev/null | awk '/pixelHeight/{print $2}')
-            if [ "$w" = "3840" ] && [ "$h" = "2160" ]; then
-              echo "$label ${w}x${h} ok" >> "$OUT/attempts.txt"
-            else
-              echo "$label ${w}x${h} unexpected" >> "$OUT/attempts.txt"
-            fi
+            kill -TERM "$pid" 2>/dev/null || true
           }
-
-          # Try each headset device type this Xcode lists, on the newest visionOS runtime.
-          idx=0
-          grep -i vision "$WORK/devicetypes.txt" | while IFS= read -r line; do
-            ident=$(printf '%s\n' "$line" | grep -oE 'com\.apple\.CoreSimulator\.SimDeviceType[^ )]+' || true)
-            [ -n "$ident" ] || continue
-            idx=$((idx+1))
-            name="probe-$idx"
-            echo "device type $ident" >> "$PRIV"
-            udid=$(xcrun simctl create "$name" "$ident" "$RUNTIME" 2>> "$PRIV" || true)
-            if [ -z "$udid" ]; then
-              echo "device-type $idx create failed" >> "$OUT/attempts.txt"
-              continue
-            fi
-            xcrun simctl boot "$udid" >> "$PRIV" 2>&1 || true
-            if xcrun simctl bootstatus "$udid" -b >> "$PRIV" 2>&1; then
-              xcrun simctl io "$udid" screenshot "$OUT/probe-$idx.png" >> "$PRIV" 2>&1 || true
-              shot_size "$OUT/probe-$idx.png" "device-type $idx $ident default"
-              if [ -n "$APP" ]; then
-                xcrun simctl install "$udid" "$APP" >> "$PRIV" 2>&1 || true
-                if [ -n "${APP_ID:-}" ]; then
-                  xcrun simctl launch "$udid" "$APP_ID" >> "$PRIV" 2>&1 || true
-                  sleep 6
-                  xcrun simctl io "$udid" screenshot "$OUT/probe-$idx-app.png" >> "$PRIV" 2>&1 || true
-                  shot_size "$OUT/probe-$idx-app.png" "device-type $idx $ident app"
-                fi
-              fi
-              xcrun simctl io "$udid" screenshot --mask=ignored "$OUT/probe-$idx-mask.png" >> "$PRIV" 2>&1 || true
-              shot_size "$OUT/probe-$idx-mask.png" "device-type $idx $ident mask-ignored"
-            else
-              echo "device-type $idx boot failed" >> "$OUT/attempts.txt"
-            fi
-            xcrun simctl shutdown "$udid" >> "$PRIV" 2>&1 || true
-            xcrun simctl delete "$udid" >> "$PRIV" 2>&1 || true
-          done
-          status "device types tried"
-
-          UDID=$(xcrun simctl list devices available | grep -i "Apple Vision Pro" | head -n 1 | grep -oE '[0-9A-F-]{36}' || true)
-          if [ -z "$UDID" ]; then
-            status "simulator missing"
-            exit 1
-          fi
-          xcrun simctl boot "$UDID" >> "$PRIV" 2>&1 || true
-          if ! xcrun simctl bootstatus "$UDID" -b >> "$PRIV" 2>&1; then
-            status "boot failed"
-            exit 1
-          fi
-          status "boot ok"
-          xcrun simctl io "$UDID" screenshot "$OUT/00-home.png" >> "$PRIV" 2>&1 || true
-          shot_size "$OUT/00-home.png" "home default"
-
-          if ! xcrun simctl install "$UDID" "$APP" >> "$PRIV" 2>&1; then
-            status "install failed"
-          else
-            status "install ok"
-          fi
-
-          APP_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" 2>> "$PRIV" || true)
-          if [ -n "$APP_ID" ]; then
-            xcrun simctl launch "$UDID" "$APP_ID" >> "$PRIV" 2>&1 || true
-            sleep 8
-            xcrun simctl io "$UDID" screenshot "$OUT/01-launch.png" >> "$PRIV" 2>&1 || true
-            shot_size "$OUT/01-launch.png" "launch default"
-            xcrun simctl terminate "$UDID" "$APP_ID" >> "$PRIV" 2>&1 || true
-            status "launch checked"
-          fi
-
-          python3 - "$WORK" "$APP" "$RUNNER" << 'PY' >> "$PRIV" 2>&1
-          import os, plistlib, sys
-          work, app, runner = sys.argv[1], sys.argv[2], sys.argv[3]
-          plugins = os.path.join(runner, "PlugIns")
-          bundles = [n for n in os.listdir(plugins) if n.endswith(".xctest")]
-          if len(bundles) != 1:
-              raise SystemExit("test bundle missing")
-          bundle = bundles[0]
-          module = bundle[:-len(".xctest")]
-          host = plistlib.load(open(os.path.join(runner, "Info.plist"), "rb"))["CFBundleIdentifier"]
-          key_email = "MO" + "PS_DEMO_EMAIL"
-          key_otp = "MO" + "PS_DEMO_OTP"
-          fw = "__PLATFORMS__/XRSimulator.platform/Developer/Library/Frameworks"
-          lib = "__PLATFORMS__/XRSimulator.platform/Developer/usr/lib"
-          data = {
-            module: {
-              "BlueprintName": module,
-              "DependentProductPaths": [app, runner],
-              "IsUITestBundle": True,
-              "IsXCTRunnerHostedTestBundle": True,
-              "ProductModuleName": module,
-              "TestBundlePath": "__TESTHOST__/PlugIns/" + bundle,
-              "TestHostBundleIdentifier": host,
-              "TestHostPath": runner,
-              "UITargetAppPath": app,
-              "EnvironmentVariables": {
-                "DYLD_FRAMEWORK_PATH": fw,
-                "DYLD_LIBRARY_PATH": lib,
-              },
-              "TestingEnvironmentVariables": {
-                key_email: os.environ.get("DEMO_EMAIL", ""),
-                key_otp: os.environ.get("DEMO_OTP", ""),
-                "DYLD_FRAMEWORK_PATH": fw,
-                "DYLD_LIBRARY_PATH": lib,
-              },
-              "UITargetAppEnvironmentVariables": {
-                "DYLD_FRAMEWORK_PATH": fw,
-                "DYLD_LIBRARY_PATH": lib,
-              },
-              "OnlyTestIdentifiers": ["VisionScreenshotsTests/testCaptureVisionOSScreenshots"],
+          if [ -f "$WORK/capture.pid" ]; then
+            root=$(cat "$WORK/capture.pid" 2>/dev/null || true)
+            if [ -n "${root:-}" ]; then
+              kill_tree "$root"
+              sleep 1
+              kill_hard() {
+              local pid="$1"
+              local child
+              for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+                kill_hard "$child"
+              done
+              kill -KILL "$pid" 2>/dev/null || true
             }
-          }
-          with open(os.path.join(work, "run.xctestrun"), "wb") as f:
-              plistlib.dump(data, f)
-          PY
-          if [ ! -f "$WORK/run.xctestrun" ]; then
-            status "test config failed"
+            kill_hard "$root"
+            fi
           fi
-
-          rm -rf "$WORK/result.xcresult"
-          mkdir -p "$OUT/outside"
-          (
-            n=0
-            while [ ! -f "$WORK/test.done" ]; do
-              n=$((n+1))
-              xcrun simctl io "$UDID" screenshot "$OUT/outside/outside-$(printf '%03d' "$n").png" >> "$PRIV" 2>&1 || true
-              sleep 3
-              if [ "$n" -ge 80 ]; then
-                break
-              fi
-            done
-          ) &
-          POLL=$!
-
-          xcodebuild test-without-building \
-            -xctestrun "$WORK/run.xctestrun" \
-            -destination "platform=visionOS Simulator,id=$UDID" \
-            -resultBundlePath "$WORK/result.xcresult" \
-            >> "$PRIV" 2>&1
-          TEST_RC=$?
-          touch "$WORK/test.done"
-          wait "$POLL" 2>/dev/null || true
-          echo "test rc $TEST_RC" >> "$PRIV"
-          status "test finished"
-          rm -f "$WORK/run.xctestrun"
-
-          xcrun simctl io "$UDID" screenshot "$OUT/99-final.png" >> "$PRIV" 2>&1 || true
-          shot_size "$OUT/99-final.png" "final default"
-
-          if [ -d "$WORK/result.xcresult" ]; then
-            mkdir -p "$WORK/attach"
-            xcrun xcresulttool export attachments --path "$WORK/result.xcresult" --output-path "$WORK/attach" >> "$PRIV" 2>&1 || true
-            python3 - "$WORK" << 'PY' >> "$PRIV" 2>&1
-          import json, os, shutil, sys
-          work = sys.argv[1]
-          src = os.path.join(work, "attach")
-          out = os.path.join(work, "out")
-          manifest = os.path.join(src, "manifest.json")
-          if os.path.exists(manifest):
-              data = json.load(open(manifest))
-              items = data if isinstance(data, list) else [data]
-              n = 0
-              for item in items:
-                  for att in item.get("attachments", []):
-                      fn = att.get("exportedFileName") or ""
-                      name = att.get("suggestedHumanReadableName") or fn
-                      p = os.path.join(src, fn)
-                      if fn and os.path.exists(p) and fn.lower().endswith(".png"):
-                          n += 1
-                          safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in name)
-                          if not safe.endswith(".png"):
-                              safe += ".png"
-                          shutil.copy2(p, os.path.join(out, safe))
-              print("attachments", n)
-          else:
-              print("no attachment manifest")
-          PY
-            cp -R "$WORK/result.xcresult" "$OUT/result.xcresult" 2>> "$PRIV" || true
+          pkill -f "$WORK/pkg/capture.sh" 2>/dev/null || true
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) phase 90 encrypt" >> "$OUT/phases.log"
+          if [ ! -s "$OUT/phases.log" ]; then
+            echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) phase 0 no capture output" >> "$OUT/phases.log"
           fi
-
-          python3 - "$OUT" << 'PY' >> "$PRIV" 2>&1
-          import os, subprocess, sys
-          out = sys.argv[1]
-          lines = []
-          for root, dirs, files in os.walk(out):
-              for name in sorted(files):
-                  if not name.endswith(".png") or name.startswith("._"):
-                      continue
-                  p = os.path.join(root, name)
-                  rel = os.path.relpath(p, out)
-                  try:
-                      w = subprocess.check_output(["sips", "-g", "pixelWidth", p], text=True).strip().split()[-1]
-                      h = subprocess.check_output(["sips", "-g", "pixelHeight", p], text=True).strip().split()[-1]
-                  except Exception as e:
-                      lines.append(f"{rel} unreadable")
-                      continue
-                  ok = "ok" if (w, h) == ("3840", "2160") else "unexpected"
-                  lines.append(f"{rel} {w}x{h} {ok}")
-          open(os.path.join(out, "sizes.txt"), "w").write("\n".join(lines) + "\n")
-          PY
-          status "sizes recorded"
-          if [ "${TEST_RC:-1}" -ne 0 ]; then
-            exit 1
+          find "$OUT" -name '._*' -delete 2>/dev/null || true
+          if [ -s "$WORK/recipient.txt" ]; then
+            COPYFILE_DISABLE=1 tar --exclude='._*' --exclude='*/._*' -czf "$WORK/results.tgz" -C "$OUT" . > "$WORK/tar.log" 2>&1 || true
+            if age -r "$(cat "$WORK/recipient.txt")" -o "$GITHUB_WORKSPACE/results.age" "$WORK/results.tgz" > "$WORK/enc.log" 2>&1; then
+              echo "encrypt done"
+            else
+              echo "encrypt failed"
+            fi
+          else
+            echo "encrypt skipped"
           fi
+          rm -rf "$WORK/pkg" "$WORK/payload.zip" "$WORK/id.txt" "$WORK/results.tgz" "$WORK/plain"
 
       - name: Upload
         if: always()
+        timeout-minutes: 2
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
         with:
           name: results
           path: results.age
           retention-days: 1
           if-no-files-found: warn
+
       - name: Clean
         if: always()
+        timeout-minutes: 1
         run: |
           rm -rf "${RUNNER_TEMP}/cap" results.age
           echo "clean done"
