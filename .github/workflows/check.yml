@@ -1,0 +1,43 @@
+name: check
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sim:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Environment
+        run: |
+          uname -m
+          sysctl -n machdep.cpu.brand_string || true
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i vision || echo "no visionOS SDK listed"
+          xcrun simctl list runtimes
+      - name: Boot Apple Vision Pro simulator
+        run: |
+          UDID=$(xcrun simctl list devices available | grep -i "Apple Vision Pro" | head -n 1 | grep -oE '[0-9A-F-]{36}' || true)
+          echo "vision device found: $([ -n "$UDID" ] && echo yes || echo no)"
+          if [ -z "$UDID" ]; then exit 0; fi
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b || true
+          xcrun simctl list devices | grep -i "Apple Vision Pro" || true
+          system_profiler SPDisplaysDataType | head -20 || true
+          mkdir -p /tmp/probe
+          xcrun simctl io "$UDID" screenshot /tmp/probe/home.png || true
+          ls -l /tmp/probe || true
+          python3 - <<'PY'
+          try:
+              from PIL import Image
+          except Exception:
+              import subprocess
+              subprocess.check_call(["python3","-m","pip","install","--quiet","pillow"])
+              from PIL import Image
+          im = Image.open("/tmp/probe/home.png").convert("RGB")
+          ex = im.getextrema()
+          print("screenshot size", im.size, "channel maxima", [e[1] for e in ex])
+          PY
