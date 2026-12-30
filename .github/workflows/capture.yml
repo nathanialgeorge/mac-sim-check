@@ -1,0 +1,230 @@
+name: capture
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Capture
+        env:
+          AGE_IDENTITY: ${{ secrets.AGE_IDENTITY }}
+          DEMO_EMAIL: ${{ secrets.DEMO_EMAIL }}
+          DEMO_OTP: ${{ secrets.DEMO_OTP }}
+        run: |
+          #!/bin/bash
+          set +x
+          set -u
+          umask 077
+          WORK="${RUNNER_TEMP:-/tmp}/cap"
+          OUT="$WORK/out"
+          PRIV="$WORK/private.log"
+          mkdir -p "$WORK" "$OUT"
+          : > "$PRIV"
+          status() { echo "$1"; }
+          
+          finish() {
+            rc=$?
+            if [ -d "$OUT" ]; then
+            cp "$PRIV" "$OUT/private.log" 2>/dev/null || true
+              if [ -n "${RECIPIENT:-}" ]; then
+                tar -czf "$WORK/results.tgz" -C "$OUT" . >> "$PRIV" 2>&1 || true
+                age -r "$RECIPIENT" -o "$GITHUB_WORKSPACE/results.age" "$WORK/results.tgz" >> "$PRIV" 2>&1 || status "encrypt failed"
+              else
+                status "encrypt skipped"
+              fi
+            fi
+            rm -rf "$WORK/plain" "$WORK/id.txt" "$WORK/results.tgz" "$WORK/run.xctestrun"
+            status "capture finished"
+            exit "$rc"
+          }
+          trap finish EXIT
+          
+          status "start"
+          if [ -z "${AGE_IDENTITY:-}" ] || [ -z "${DEMO_EMAIL:-}" ] || [ -z "${DEMO_OTP:-}" ]; then
+            status "missing secret"
+            exit 1
+          fi
+          
+          printf '%s\n' "$AGE_IDENTITY" > "$WORK/id.txt"
+          RECIPIENT=$(age-keygen -y "$WORK/id.txt" 2>> "$PRIV" || true)
+          if [ -z "${RECIPIENT:-}" ]; then
+            if ! command -v brew >/dev/null 2>&1; then
+              status "decrypt tool missing"
+              exit 1
+            fi
+            brew install age >> "$PRIV" 2>&1 || true
+            RECIPIENT=$(age-keygen -y "$WORK/id.txt" 2>> "$PRIV" || true)
+          fi
+          if [ -z "${RECIPIENT:-}" ]; then
+            status "decrypt tool missing"
+            exit 1
+          fi
+          
+          if ! age -d -i "$WORK/id.txt" -o "$WORK/payload.zip" payload.age >> "$PRIV" 2>&1; then
+            status "decrypt failed"
+            exit 1
+          fi
+          status "decrypt ok"
+          mkdir -p "$WORK/plain"
+          if ! ditto -x -k "$WORK/payload.zip" "$WORK/plain" >> "$PRIV" 2>&1; then
+            status "unpack failed"
+            exit 1
+          fi
+          rm -f "$WORK/payload.zip"
+          APP=""
+          RUNNER=""
+          for d in "$WORK/plain"/*.app; do
+            [ -d "$d" ] || continue
+            case "$d" in
+              *Runner.app) RUNNER="$d" ;;
+              *) APP="$d" ;;
+            esac
+          done
+          if [ -z "$APP" ] || [ -z "$RUNNER" ]; then
+            status "package incomplete"
+            exit 1
+          fi
+          status "unpack ok"
+          
+          UDID=$(xcrun simctl list devices available | grep -i "Apple Vision Pro" | head -n 1 | grep -oE '[0-9A-F-]{36}' || true)
+          if [ -z "$UDID" ]; then
+            status "simulator missing"
+            exit 1
+          fi
+          xcrun simctl boot "$UDID" >> "$PRIV" 2>&1 || true
+          if ! xcrun simctl bootstatus "$UDID" -b >> "$PRIV" 2>&1; then
+            status "boot failed"
+            exit 1
+          fi
+          status "boot ok"
+          xcrun simctl io "$UDID" screenshot "$OUT/00-home.png" >> "$PRIV" 2>&1 || true
+          
+          if ! xcrun simctl install "$UDID" "$APP" >> "$PRIV" 2>&1; then
+            status "install failed"
+            exit 1
+          fi
+          status "install ok"
+          
+          APP_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" 2>> "$PRIV" || true)
+          if [ -n "$APP_ID" ]; then
+            xcrun simctl launch "$UDID" "$APP_ID" >> "$PRIV" 2>&1 || true
+            sleep 8
+            xcrun simctl io "$UDID" screenshot "$OUT/01-launch.png" >> "$PRIV" 2>&1 || true
+            xcrun simctl terminate "$UDID" "$APP_ID" >> "$PRIV" 2>&1 || true
+            status "launch checked"
+          fi
+
+          python3 - "$WORK" "$APP" "$RUNNER" << 'PY' >> "$PRIV" 2>&1
+          import os, plistlib, sys
+          work, app, runner = sys.argv[1], sys.argv[2], sys.argv[3]
+          plugins = os.path.join(runner, "PlugIns")
+          bundles = [n for n in os.listdir(plugins) if n.endswith(".xctest")]
+          if len(bundles) != 1:
+              raise SystemExit("test bundle missing")
+          bundle = bundles[0]
+          module = bundle[:-len(".xctest")]
+          host = plistlib.load(open(os.path.join(runner, "Info.plist"), "rb"))["CFBundleIdentifier"]
+          key_email = "MO" + "PS_DEMO_EMAIL"
+          key_otp = "MO" + "PS_DEMO_OTP"
+          data = {
+            module: {
+              "BlueprintName": module,
+              "DependentProductPaths": [app, runner],
+              "IsUITestBundle": True,
+              "IsXCTRunnerHostedTestBundle": True,
+              "ProductModuleName": module,
+              "TestBundlePath": "__TESTHOST__/PlugIns/" + bundle,
+              "TestHostBundleIdentifier": host,
+              "TestHostPath": runner,
+              "UITargetAppPath": app,
+              "TestingEnvironmentVariables": {
+                key_email: os.environ.get("DEMO_EMAIL", ""),
+                key_otp: os.environ.get("DEMO_OTP", ""),
+              },
+              "OnlyTestIdentifiers": ["VisionScreenshotsTests/testCaptureVisionOSScreenshots"],
+            }
+          }
+          with open(os.path.join(work, "run.xctestrun"), "wb") as f:
+              plistlib.dump(data, f)
+          PY
+          
+          rm -rf "$WORK/result.xcresult"
+          set +e
+          xcodebuild test-without-building \
+            -xctestrun "$WORK/run.xctestrun" \
+            -destination "platform=visionOS Simulator,id=$UDID" \
+            -resultBundlePath "$WORK/result.xcresult" \
+            >> "$PRIV" 2>&1
+          TEST_RC=$?
+          set -e
+          echo "test rc $TEST_RC" >> "$PRIV"
+          status "test finished"
+          rm -f "$WORK/run.xctestrun"
+          
+          xcrun simctl io "$UDID" screenshot "$OUT/99-final.png" >> "$PRIV" 2>&1 || true
+          
+          if [ -d "$WORK/result.xcresult" ]; then
+            mkdir -p "$WORK/attach"
+            xcrun xcresulttool export attachments --path "$WORK/result.xcresult" --output-path "$WORK/attach" >> "$PRIV" 2>&1 || true
+            python3 - "$WORK" << 'PY' >> "$PRIV" 2>&1
+          import json, os, shutil, sys
+          work = sys.argv[1]
+          src = os.path.join(work, "attach")
+          out = os.path.join(work, "out")
+          manifest = os.path.join(src, "manifest.json")
+          if os.path.exists(manifest):
+              data = json.load(open(manifest))
+              items = data if isinstance(data, list) else [data]
+              n = 0
+              for item in items:
+                  for att in item.get("attachments", []):
+                      fn = att.get("exportedFileName") or ""
+                      name = att.get("suggestedHumanReadableName") or fn
+                      p = os.path.join(src, fn)
+                      if fn and os.path.exists(p) and fn.lower().endswith(".png"):
+                          n += 1
+                          safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in name)
+                          if not safe.endswith(".png"):
+                              safe += ".png"
+                          shutil.copy2(p, os.path.join(out, safe))
+              print("attachments", n)
+          else:
+              print("no attachment manifest")
+          PY
+            cp -R "$WORK/result.xcresult" "$OUT/result.xcresult" 2>> "$PRIV" || true
+          fi
+          
+          cp "$PRIV" "$OUT/private.log" 2>/dev/null || true
+          python3 - "$OUT" << 'PY' > "$OUT/sizes.txt" 2>&1
+          import os, subprocess, sys
+          out = sys.argv[1]
+          for name in sorted(os.listdir(out)):
+              if not name.endswith(".png"):
+                  continue
+              p = os.path.join(out, name)
+              w = subprocess.check_output(["sips", "-g", "pixelWidth", p], text=True).strip().split()[-1]
+              h = subprocess.check_output(["sips", "-g", "pixelHeight", p], text=True).strip().split()[-1]
+              ok = "ok" if (w, h) == ("3840", "2160") else "unexpected"
+              print(f"{name} {w}x{h} {ok}")
+          PY
+          status "sizes recorded"
+          
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
+        with:
+          name: results
+          path: results.age
+          retention-days: 1
+          if-no-files-found: warn
+      - name: Clean
+        if: always()
+        run: |
+          rm -rf "${RUNNER_TEMP}/cap" results.age
+          echo "clean done"
